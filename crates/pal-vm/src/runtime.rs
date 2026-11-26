@@ -1,8 +1,8 @@
 use std::sync::Arc;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fmt;
-use std::fs::File;
 use std::io::{Read, Seek, SeekFrom, Write};
+use pal_asset::vfs;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -1757,7 +1757,7 @@ impl ScriptRuntime {
 
     pub fn load_portable_system_data(&mut self, root: &Path) {
         let path = portable_system_data_path(root);
-        let Ok(text) = std::fs::read_to_string(&path) else {
+        let Some(text) = vfs::read_all(&path).ok().and_then(|bytes| String::from_utf8(bytes).ok()) else {
             return;
         };
         for line in text.lines() {
@@ -1834,11 +1834,8 @@ impl ScriptRuntime {
 
     fn write_portable_system_mem(&self, root: &Path) -> std::io::Result<PathBuf> {
         let path = portable_system_mem_path(root);
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
         let bytes = encode_portable_system_mem(&self.system_mem);
-        std::fs::write(&path, bytes)?;
+        vfs::write_save(&path, &bytes)?;
         log::debug!(
             "[trace-save] wrote portable system mem {} ({} words)",
             path.display(),
@@ -1849,11 +1846,8 @@ impl ScriptRuntime {
 
     fn write_portable_read_lines(&self, root: &Path) -> std::io::Result<PathBuf> {
         let path = portable_read_lines_path(root);
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
         let bytes = encode_portable_read_lines(&self.read_text_ids);
-        std::fs::write(&path, bytes)?;
+        vfs::write_save(&path, &bytes)?;
         log::debug!(
             "[trace-save] wrote portable read lines {} ({} ids)",
             path.display(),
@@ -1887,9 +1881,6 @@ impl ScriptRuntime {
 
     fn write_portable_system_data(&self, root: &Path) -> std::io::Result<PathBuf> {
         let path = portable_system_data_path(root);
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
         let mut text = format!(
             "master_volume_percent={}\nmaster_muted={}\nbgm_volume_percent={}\nbgm_muted={}\nvoice_volume_percent={}\nvoice_muted={}\ntext_skip_enabled={}\ntext_auto_enabled={}\ntext_speed_percent={}\nauto_speed_percent={}\nskip_gate={}\n",
             self.master_volume_percent,
@@ -1913,7 +1904,7 @@ impl ScriptRuntime {
         for (slot, enabled) in &self.voice_ex_enabled {
             text.push_str(&format!("voice_ex_enabled_{slot}={}\n", i32::from(*enabled)));
         }
-        std::fs::write(&path, text)?;
+        vfs::write_save(&path, text.as_bytes())?;
         log::debug!("[trace-save] wrote portable system data {}", path.display());
         Ok(path)
     }
@@ -7066,7 +7057,7 @@ impl ScriptRuntime {
                         || resource_manager
                             .as_ref()
                             .is_some_and(|manager| (0..=999).any(|candidate| {
-                                portable_save_path(manager.root(), candidate).is_file()
+                                vfs::is_file(&portable_save_path(manager.root(), candidate))
                                     || find_loose_save_file(
                                         manager.root(),
                                         &original_save_filename(candidate),
@@ -7078,8 +7069,7 @@ impl ScriptRuntime {
                     let has_loose_file = resource_manager
                         .as_ref()
                         .and_then(|manager| {
-                            portable_save_path(manager.root(), slot)
-                                .is_file()
+                            vfs::is_file(&portable_save_path(manager.root(), slot))
                                 .then_some(portable_save_path(manager.root(), slot))
                                 .or_else(|| {
                                     find_loose_save_file(
@@ -7359,10 +7349,7 @@ impl ScriptRuntime {
         let snapshot_bytes = encode_runtime_save_snapshot(snapshot)?;
         let bytes = encode_original_save(&prefix, &snapshot_bytes);
         let path = original_save_path(root, slot);
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
-        std::fs::write(&path, bytes)?;
+        vfs::write_save(&path, &bytes)?;
         Ok(path)
     }
 
@@ -7456,14 +7443,8 @@ impl ScriptRuntime {
         let src_path = find_loose_save_file(manager.root(), &original_save_filename(src))
             .unwrap_or_else(|| original_save_path(manager.root(), src));
         let dest_path = original_save_path(manager.root(), dest);
-        let copied = if src_path.is_file() {
-            if let Some(parent) = dest_path.parent() {
-                let _ = std::fs::create_dir_all(parent);
-            }
-            std::fs::copy(&src_path, &dest_path).is_ok()
-        } else {
-            false
-        };
+        let copied = vfs::read_all(&src_path)
+            .is_ok_and(|bytes| vfs::write_save(&dest_path, &bytes).is_ok());
         if copied {
             if let Some(snapshot) = self.save_state.snapshots.get(&src).cloned() {
                 self.save_state.snapshots.insert(dest, snapshot);
@@ -7547,7 +7528,7 @@ impl ScriptRuntime {
         };
         let path = find_loose_save_file(manager.root(), &original_save_filename(slot))
             .unwrap_or_else(|| original_save_path(manager.root(), slot));
-        if !path.is_file() {
+        if !vfs::is_file(&path) {
             log::debug!("[trace-save] save_lock slot={slot} missing");
             return ExtCallOutcome::Value(1);
         }
@@ -7568,9 +7549,7 @@ impl ScriptRuntime {
         self.save_state.last_slot = slot;
         let from_file = resource_manager.as_ref().and_then(|manager| {
             let path = find_loose_save_file(manager.root(), &original_save_filename(slot))?;
-            let mut file = File::open(path).ok()?;
-            let mut header = [0_u8; 8];
-            file.read_exact(&mut header).ok()?;
+            let header = vfs::read_range(&path, 0, 8).ok()?;
             Some(read_lock_dword(&header))
         });
         let value = from_file
@@ -7621,14 +7600,11 @@ impl ScriptRuntime {
             );
             return ExtCallOutcome::Value(1);
         };
-        let Ok(metadata) = std::fs::metadata(&path) else {
+        let Ok(modified) = vfs::modified(&path) else {
             log::debug!(
                 "[trace-save] savetimedraw slot={sprite_slot} path={} metadata failed",
                 path.display()
             );
-            return ExtCallOutcome::Value(1);
-        };
-        let Ok(modified) = metadata.modified() else {
             return ExtCallOutcome::Value(1);
         };
         let text = format_save_time(modified, format_mode);
@@ -7821,7 +7797,7 @@ impl ScriptRuntime {
         };
         let path = find_loose_save_file(manager.root(), &original_save_filename(slot))
             .unwrap_or_else(|| original_save_path(manager.root(), slot));
-        let deleted = path.is_file() && std::fs::remove_file(&path).is_ok();
+        let deleted = vfs::remove_save(&path).is_ok();
         if deleted {
             self.save_state.snapshots.remove(&slot);
         }
@@ -14790,7 +14766,7 @@ impl ScriptRuntime {
             false
         } else if let Some(manager) = resource_manager {
             let loose = manager.root().join(&name);
-            loose.exists() || manager.open(&name).is_ok()
+            vfs::is_file(&loose) || manager.open(&name).is_ok()
         } else {
             std::path::Path::new(&name).exists()
         };
@@ -16348,24 +16324,19 @@ fn find_loose_save_file(root: &Path, filename: &str) -> Option<PathBuf> {
         root.join("patch").join("save").join(filename),
         pal_asset::vfs::save_directory(root).join(filename),
     ];
-    candidates.into_iter().find(|path| path.is_file())
+    candidates.into_iter().find(|path| vfs::is_file(path))
 }
 
 fn write_save_lock_dword(path: &Path, value: i32) -> std::io::Result<()> {
-    let mut file = std::fs::OpenOptions::new()
-        .read(true)
-        .write(true)
-        .open(path)?;
-    let mut header = [0_u8; 8];
-    file.read_exact(&mut header)?;
-    if &header == b"SENARSAV" {
+    let mut bytes = read_save_bytes(path)?;
+    if bytes.len() < 8 || bytes.starts_with(b"SENARSAV") {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidData,
-            "portable-only save has no lock dword",
+            "save has no lock dword",
         ));
     }
-    file.seek(SeekFrom::Start(0))?;
-    file.write_all(&value.to_le_bytes())
+    bytes[..4].copy_from_slice(&value.to_le_bytes());
+    vfs::write_save(path, &bytes)
 }
 
 fn portable_save_dir(root: &Path) -> PathBuf {
@@ -16589,20 +16560,17 @@ fn write_runtime_save_snapshot(
     snapshot: &RuntimeSaveSnapshot,
 ) -> std::io::Result<PathBuf> {
     let path = original_save_path(root, slot);
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
     let (width, height) = (DEFAULT_THUMB_WIDTH, DEFAULT_THUMB_HEIGHT);
     let prefix = OriginalSavePrefix::empty(width, height);
     let snapshot_bytes = encode_runtime_save_snapshot(snapshot)?;
-    std::fs::write(&path, encode_original_save(&prefix, &snapshot_bytes))?;
+    vfs::write_save(&path, &encode_original_save(&prefix, &snapshot_bytes))?;
     Ok(path)
 }
 
 fn read_original_save_prefix(root: &Path, slot: i32) -> std::io::Result<OriginalSavePrefix> {
     let path = find_loose_save_file(root, &original_save_filename(slot))
         .unwrap_or_else(|| original_save_path(root, slot));
-    let mut file = File::open(path)?;
+    let mut file = std::io::Cursor::new(read_save_bytes(path.as_ref())?);
     let mut header = [0_u8; HEADER_BEFORE_PIXELS];
     file.read_exact(&mut header)?;
     let prefix_len = original_prefix_len(&header).ok_or_else(|| {
@@ -16621,14 +16589,14 @@ fn read_original_save_prefix(root: &Path, slot: i32) -> std::io::Result<Original
 fn read_runtime_save_snapshot(root: &Path, slot: i32) -> std::io::Result<RuntimeSaveSnapshot> {
     let original = find_loose_save_file(root, &original_save_filename(slot))
         .unwrap_or_else(|| original_save_path(root, slot));
-    let original_error = if original.is_file() {
+    let original_error = if vfs::is_file(&original) {
         match read_snapshot_file(&original) {
             Ok(snapshot) => return Ok(snapshot),
             Err(error) => Some(error),
         }
     } else { None };
     let legacy = portable_save_path(root, slot);
-    if legacy.is_file() {
+    if vfs::is_file(&legacy) {
         return read_snapshot_file(&legacy);
     }
     if let Some(error) = original_error { return Err(error); }
@@ -16638,8 +16606,12 @@ fn read_runtime_save_snapshot(root: &Path, slot: i32) -> std::io::Result<Runtime
     ))
 }
 
+fn read_save_bytes(path: &Path) -> std::io::Result<Vec<u8>> {
+    vfs::read_all(path).map_err(std::io::Error::other)
+}
+
 fn read_snapshot_file(path: &Path) -> std::io::Result<RuntimeSaveSnapshot> {
-    let mut file = File::open(path)?;
+    let mut file = std::io::Cursor::new(read_save_bytes(path.as_ref())?);
     let mut magic = [0_u8; 8];
     file.read_exact(&mut magic)?;
     if &magic == b"SENARSAV" {
