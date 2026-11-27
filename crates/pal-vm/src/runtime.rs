@@ -556,6 +556,7 @@ pub struct ScriptRuntime {
     /// Native voice_wait stores a wait mask and rewinds PC until the voice checker reports idle.
     pending_voice_wait_slot: Option<i32>,
     font_state: PalFontSystem,
+    dense_text: bool,
     text_state: TextSubsystemState,
     tips_state: TipsState,
     /// Text skip latch (koikake.exe ADVctx+0x31828, written by skip_set
@@ -1029,6 +1030,7 @@ struct AdvTextPanelCache {
     /// Fully rasterized body text block (all characters).
     text_width: u32,
     text_rgba: Vec<u8>,
+    dense_text_rgba: Option<Vec<u8>>,
     thresholds: Option<TextThresholdMap>,
     text_origin_x: u32,
     text_origin_y: u32,
@@ -1549,6 +1551,7 @@ impl ScriptRuntime {
             se_muted: BTreeMap::new(),
             pending_voice_wait_slot: None,
             font_state: PalFontSystem::new(),
+            dense_text: false,
             text_state: TextSubsystemState::default(),
             tips_state: TipsState::default(),
             text_skip_enabled: false,
@@ -1646,6 +1649,13 @@ impl ScriptRuntime {
             self.font_state.set_type_word(font_type as i32);
         }
         self.system_ini = Some(ini);
+    }
+
+    pub(crate) fn enable_dense_text(&mut self) {
+        if !self.dense_text {
+            self.dense_text = true;
+            self.text_state.dirty = true;
+        }
     }
 
     pub fn load_configured_font(
@@ -2462,9 +2472,13 @@ impl ScriptRuntime {
                     let (mark_x, mark_y) = cache.text_end_position();
                     (mark_w, mark_h, mark_rgba, mark_x, mark_y)
                 });
-                compose_adv_text_frame(cache, reveal_limit, animation_progress, wait_mark)
+                let logical = compose_adv_text_frame(cache, reveal_limit, animation_progress, wait_mark.as_ref(), false);
+                let dense = cache.dense_text_rgba.as_ref().map(|_| {
+                    compose_adv_text_frame(cache, reveal_limit, animation_progress, wait_mark.as_ref(), true).2
+                });
+                (logical, dense)
             });
-            if let Some((width, height, rgba, x, y)) = composed {
+            if let Some(((width, height, rgba, x, y), dense)) = composed {
                 // Native PAL draws ADV text windows above scene sprites but
                 // below the Game.exe button layer; the synthetic sprite must
                 // join the native depth band or it buries the ADV chrome.
@@ -2494,6 +2508,9 @@ impl ScriptRuntime {
                     "adv:text".to_owned(),
                 ) {
                     self.text_state.sprite = Some(handle);
+                }
+                if let (Some(handle), Some(dense)) = (self.text_state.sprite, dense) {
+                    sprites.set_dense_text(handle, dense);
                 }
                 self.text_state.presented_frame = Some(frame_key);
             }
@@ -2532,6 +2549,21 @@ impl ScriptRuntime {
             panel_text_width,
             panel_text_height,
         );
+        let dense_text_rgba = if self.dense_text && text_width <= 2048 && text_height <= 2048 {
+            let mut dense = vec![0; text_width as usize * text_height as usize * 16];
+            let mut has_outline = false;
+            for (line, layout) in full_lines.iter().zip(&lines) {
+                let (w, h, pixels) = if let Some(raster) = self.font_state.rasterize_dense(line) {
+                    has_outline = true;
+                    raster
+                } else if !line.is_empty() {
+                    let (w, h, pixels) = self.font_state.rasterize(line);
+                    (w * 2, h * 2, double_rgba(&pixels, w, h))
+                } else { continue };
+                blit_rgba(&mut dense, text_width * 2, text_height * 2, &pixels, w, h, 0, layout.y * 2);
+            }
+            has_outline.then_some(dense)
+        } else { None };
         self.capture_tips_layout(body, &lines);
         self.apply_tips_colors(body, &full_lines, &lines, text_width, text_height, &mut text_rgba);
         let full_char_count = lines.iter().map(|line| line.char_count).sum();
@@ -2611,6 +2643,8 @@ impl ScriptRuntime {
             text_width,
             thresholds: self.registered_text_animation.map(|mode| TextThresholdMap::build(mode, text_width, text_height, &lines, self.font_state.effect())),
             text_rgba,
+            dense_text_rgba: (panel_width <= 2048 && panel_height <= 2048 && !body.contains('<'))
+                .then_some(dense_text_rgba).flatten(),
             text_origin_x,
             text_origin_y,
             lines,
@@ -2634,6 +2668,7 @@ impl ScriptRuntime {
         self.font_state.set_font_size(22);
         let (name, _) = parse_pal_text_directives(name);
         let (name_width, name_height, name_rgba) = self.font_state.rasterize(&name);
+        let dense = self.dense_text.then(|| self.font_state.rasterize_dense(&name)).flatten();
         self.font_state.set_font_size(saved_size);
         self.font_state.set_color(saved_color.0, saved_color.1);
         let name_surface_width = name_width.max(1);
@@ -2702,6 +2737,11 @@ impl ScriptRuntime {
             "adv:name".to_owned(),
         ) {
             self.text_state.name_sprite = Some(handle);
+        }
+        if let (Some(handle), Some((w, h, dense))) = (self.text_state.name_sprite, dense) {
+            if (w, h) == (name_surface_width * 2, name_surface_height * 2) {
+                sprites.set_dense_text(handle, dense);
+            }
         }
     }
 
@@ -17599,15 +17639,39 @@ fn adv_text_base_panel(
 /// Composite one presented ADV text frame from the cached panel and text
 /// block, clipping body glyphs at the smooth reveal limit and optionally
 /// blitting the wait mark. Returns the surface plus its sprite position.
+fn double_rgba(pixels: &[u8], width: u32, height: u32) -> Vec<u8> {
+    let stride = width as usize * 4;
+    if stride == 0 { return Vec::new() }
+    let mut out = vec![0; stride * height as usize * 4];
+    for (y, row) in pixels.chunks_exact(stride).take(height as usize).enumerate() {
+        let out_row = &mut out[y * stride * 4..(y + 1) * stride * 4];
+        let (top, bottom) = out_row.split_at_mut(stride * 2);
+        for (pixel, expanded) in row.chunks_exact(4).zip(top.chunks_exact_mut(8)) {
+            expanded[..4].copy_from_slice(pixel);
+            expanded[4..].copy_from_slice(pixel);
+        }
+        bottom.copy_from_slice(top);
+    }
+    out
+}
+
 fn compose_adv_text_frame(
     cache: &AdvTextPanelCache,
     reveal_limit: Option<(usize, u32)>,
     animation_progress: Option<u32>,
-    wait_mark: Option<(u32, u32, Vec<u8>, u32, u32)>,
+    wait_mark: Option<&(u32, u32, Vec<u8>, u32, u32)>,
+    dense: bool,
 ) -> (u32, u32, Vec<u8>, i32, i32) {
-    let mut rgba = cache.panel_rgba.clone();
-    let width = cache.panel_width;
-    let height = cache.panel_height;
+    let scale = if dense { 2 } else { 1 };
+    let width = cache.panel_width * scale;
+    let height = cache.panel_height * scale;
+    let mut rgba = if dense {
+        double_rgba(&cache.panel_rgba, cache.panel_width, cache.panel_height)
+    } else {
+        cache.panel_rgba.clone()
+    };
+    let text = if dense { cache.dense_text_rgba.as_ref().unwrap() } else { &cache.text_rgba };
+    let text_width = cache.text_width * scale;
     for (index, line) in cache.lines.iter().enumerate() {
         let x_limit = match reveal_limit {
             None => u32::MAX,
@@ -17621,25 +17685,22 @@ fn compose_adv_text_frame(
                 }
             }
         };
-        let x_limit = x_limit.min(cache.text_width);
+        let x_limit = x_limit.min(cache.text_width) * scale;
         if x_limit == 0 {
             continue;
         }
-        for sy in 0..line.height {
-            let dy = cache
-                .text_origin_y
-                .saturating_add(line.y)
-                .saturating_add(sy);
+        for sy in 0..line.height * scale {
+            let dy = (cache.text_origin_y + line.y) * scale + sy;
             if dy >= height {
                 break;
             }
             for sx in 0..x_limit {
-                let dx = cache.text_origin_x + sx;
+                let dx = cache.text_origin_x * scale + sx;
                 if dx >= width {
                     break;
                 }
-                let si = (((line.y + sy) * cache.text_width + sx) * 4) as usize;
-                let Some(src) = cache.text_rgba.get(si..si + 4) else {
+                let si = (((line.y * scale + sy) * text_width + sx) * 4) as usize;
+                let Some(src) = text.get(si..si + 4) else {
                     continue;
                 };
                 if src[3] == 0 {
@@ -17648,25 +17709,23 @@ fn compose_adv_text_frame(
                 let di = ((dy * width + dx) * 4) as usize;
                 let mut pixel: [u8; 4] = src.try_into().unwrap();
                 if let (Some(map), Some(progress)) = (&cache.thresholds, animation_progress) {
-                    pixel[3] = map.alpha(si / 4, pixel[3], progress);
+                    let logical = ((line.y + sy / scale) * cache.text_width + sx / scale) as usize;
+                    pixel[3] = map.alpha(logical, pixel[3], progress);
                 }
                 alpha_blend_rgba(&mut rgba[di..di + 4], &pixel);
             }
         }
     }
     if let Some((mark_w, mark_h, mark_rgba, mark_x, mark_y)) = wait_mark {
-        blit_rgba(
-            &mut rgba,
-            width,
-            height,
-            &mark_rgba,
-            mark_w,
-            mark_h,
-            cache.text_origin_x.saturating_add(mark_x),
-            cache
-                .text_origin_y
-                .saturating_add(mark_y)
-                .saturating_add(4),
+        let scaled;
+        let mark_rgba = if dense {
+            scaled = double_rgba(mark_rgba, *mark_w, *mark_h);
+            &scaled
+        } else { mark_rgba };
+        blit_rgba(&mut rgba, width, height, mark_rgba,
+            mark_w * scale, mark_h * scale,
+            cache.text_origin_x.saturating_add(*mark_x) * scale,
+            cache.text_origin_y.saturating_add(*mark_y).saturating_add(4) * scale,
         );
     }
     (width, height, rgba, cache.sprite_x, cache.sprite_y)
@@ -19471,13 +19530,14 @@ mod tests {
         for px in text_rgba.chunks_exact_mut(4) {
             px.copy_from_slice(&[200, 200, 200, 255]);
         }
-        let cache = AdvTextPanelCache {
+        let mut cache = AdvTextPanelCache {
             thresholds: None,
             panel_width: 8,
             panel_height: 4,
             panel_rgba,
             text_width: 8,
             text_rgba,
+            dense_text_rgba: None,
             text_origin_x: 0,
             text_origin_y: 1,
             lines: vec![
@@ -19507,22 +19567,32 @@ mod tests {
 
         // Half-way through the second character of the first line: only the
         // first three text columns are blended, the second line stays hidden.
-        let (w, h, rgba, sx, sy) = compose_adv_text_frame(&cache, Some((0, 3)), None, None);
+        let (w, h, rgba, sx, sy) = compose_adv_text_frame(&cache, Some((0, 3)), None, None, false);
         assert_eq!((w, h, sx, sy), (8, 4, 3, 5));
         assert_eq!(panel_pixel(&rgba, 2, 1), vec![200, 200, 200, 255]);
         assert_eq!(panel_pixel(&rgba, 3, 1), vec![16, 16, 20, 255]);
         assert_eq!(panel_pixel(&rgba, 0, 2), vec![16, 16, 20, 255]);
 
         // A limit on the second line keeps the first line fully visible.
-        let (_, _, rgba, _, _) = compose_adv_text_frame(&cache, Some((1, 2)), None, None);
+        let (_, _, rgba, _, _) = compose_adv_text_frame(&cache, Some((1, 2)), None, None, false);
         assert_eq!(panel_pixel(&rgba, 7, 1), vec![200, 200, 200, 255]);
         assert_eq!(panel_pixel(&rgba, 1, 2), vec![200, 200, 200, 255]);
         assert_eq!(panel_pixel(&rgba, 2, 2), vec![16, 16, 20, 255]);
 
         // No limit presents the entire cached text block.
-        let (_, _, full, _, _) = compose_adv_text_frame(&cache, None, None, None);
+        let (_, _, full, _, _) = compose_adv_text_frame(&cache, None, None, None, false);
         assert_eq!(panel_pixel(&full, 7, 1), vec![200, 200, 200, 255]);
         assert_eq!(panel_pixel(&full, 3, 2), vec![200, 200, 200, 255]);
+
+        let mut dense_body = double_rgba(&cache.text_rgba, 8, 2);
+        dense_body[5 * 4..6 * 4].copy_from_slice(&[123, 123, 123, 255]);
+        cache.dense_text_rgba = Some(dense_body);
+        let (w, h, dense, x, y) = compose_adv_text_frame(&cache, Some((0, 3)), None, None, true);
+        let dense_pixel = |x: usize, y: usize| &dense[(y * w as usize + x) * 4..][..4];
+        assert_eq!((w, h, x, y), (16, 8, 3, 5));
+        assert_eq!(dense_pixel(5, 2), &[123, 123, 123, 255]);
+        assert_eq!(dense_pixel(6, 2), &[16, 16, 20, 255]);
+        assert_eq!(dense_pixel(0, 4), &[16, 16, 20, 255]);
     }
 
     #[test]

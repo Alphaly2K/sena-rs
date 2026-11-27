@@ -41,6 +41,26 @@ pub(super) fn draw_glyph(
     effect: u16,
     profile: PalFontProfile,
 ) {
+    draw_glyph_at_density(pixels, width, height, coverage, coverage_stride, coverage_height,
+        x, y, color, effect_color, effect, profile, 1);
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn draw_glyph_at_density(
+    pixels: &mut [u8],
+    width: u32,
+    height: u32,
+    coverage: &[u8],
+    coverage_stride: u32,
+    coverage_height: u32,
+    x: i32,
+    y: i32,
+    color: u32,
+    effect_color: u32,
+    effect: u16,
+    profile: PalFontProfile,
+    density: i32,
+) {
     if effect > 3 || (effect == 3 && profile == PalFontProfile::Koikake) {
         return;
     }
@@ -55,8 +75,8 @@ pub(super) fn draw_glyph(
                 if value == 0 {
                     continue;
                 }
-                let px = i64::from(x) + i64::from(source_x) + i64::from(offset_x);
-                let py = i64::from(y) + i64::from(source_y) + i64::from(offset_y);
+                let px = i64::from(x) + i64::from(source_x) + i64::from(offset_x * density);
+                let py = i64::from(y) + i64::from(source_y) + i64::from(offset_y * density);
                 if px < 0 || py < 0 || px >= i64::from(width) || py >= i64::from(height) {
                     continue;
                 }

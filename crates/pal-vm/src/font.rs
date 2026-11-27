@@ -384,6 +384,26 @@ impl PalFontSystem {
         })
     }
 
+    pub(crate) fn rasterize_dense(&self, text: &str) -> Option<(u32, u32, Vec<u8>)> {
+        let size = self.layout_font_size();
+        if size == 0 || text.is_empty() || self.has_native_markup(text) || self.bitmap(text).is_some() {
+            return None;
+        }
+        let (width, height) = self.native_size(text);
+        if width > 2048 || height > 2048 { return None; }
+        let (width, height) = (width * 2, height * 2);
+        let mut pixels = vec![0; width as usize * height as usize * 4];
+        for (index, line) in text.split(['\r', '\n']).enumerate() {
+            let (w, h, source) = self.fallback.rasterize_line(line, f32::from(size) * 2.0, [255; 4]);
+            let coverage: Vec<_> = source.chunks_exact(4)
+                .map(|pixel| ((u16::from(pixel[3]) + 3) / 4) as u8).collect();
+            raster::draw_glyph_at_density(&mut pixels, width, height, &coverage, w, h, 0,
+                (index as i32) * i32::from(size) * 2, self.color, self.effect_color,
+                self.effect, self.profile, 2);
+        }
+        Some((width, height, pixels))
+    }
+
     pub fn try_rasterize(&self, text: &str) -> Result<(u32, u32, Vec<u8>), &'static str> {
         if self.has_native_markup(text) {
             return self.rasterize_markup(text);

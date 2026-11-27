@@ -157,7 +157,7 @@ impl SpriteSystem {
         if expected == 0 || pixels.len() != expected { return None; }
         let id = self.allocate_surface_id();
         self.insert_texture(SceneTexture { id: SceneTextureId(id.0), generation: 1,
-            width, height, format: SceneTextureFormat::Rgba8, pixels });
+            width, height, format: SceneTextureFormat::Rgba8, pixels, dense_text: None });
         let mut desc = SpriteDesc::new(SceneTextureId(id.0), width, height);
         desc.position = position;
         desc.base_priority = priority;
@@ -247,6 +247,14 @@ impl SpriteSystem {
             return true;
         }
         false
+    }
+
+    pub(crate) fn set_dense_text(&mut self, handle: SpriteHandle, rgba: Vec<u8>) {
+        let id = self.get(handle).map(|sprite| sprite.surface);
+        if let Some(surface) = id.and_then(|id| self.surfaces.get_mut(&id)) {
+            debug_assert_eq!(rgba.len(), surface.width as usize * surface.height as usize * 16);
+            surface.dense_text = Some(Arc::new(rgba));
+        }
     }
 
     pub fn replace_msprite_frame(
@@ -2300,6 +2308,7 @@ pub struct SpriteSurface {
     pub format: SceneTextureFormat,
     pub pixels: Arc<Vec<u8>>,
     pub dirty: bool,
+    dense_text: Option<Arc<Vec<u8>>>,
 }
 
 impl SpriteSurface {
@@ -2312,6 +2321,7 @@ impl SpriteSurface {
             height: texture.height,
             format: texture.format,
             pixels: texture.pixels,
+            dense_text: texture.dense_text,
             dirty: false,
         }
     }
@@ -2348,6 +2358,7 @@ impl SpriteSurface {
             height,
             format: SceneTextureFormat::Rgba8,
             pixels: Arc::new(pixels),
+            dense_text: None,
             dirty: false,
         })
     }
@@ -2362,6 +2373,7 @@ impl SpriteSurface {
 
     pub fn mark_dirty(&mut self) {
         self.dirty = true;
+        self.dense_text = None;
         self.generation = self.generation.saturating_add(1).max(1);
     }
 
@@ -2378,6 +2390,7 @@ impl SpriteSurface {
             height: self.height,
             format: self.format,
             pixels: self.pixels.clone(),
+            dense_text: self.dense_text.clone(),
         }
     }
 }

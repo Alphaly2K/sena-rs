@@ -302,6 +302,12 @@ impl Engine {
         Ok(())
     }
 
+    pub fn enable_dense_text(&mut self) {
+        if let Some(runtime) = self.runtime.as_mut() {
+            runtime.enable_dense_text();
+        }
+    }
+
     pub fn runtime(&self) -> Option<&ScriptRuntime> {
         self.runtime.as_ref()
     }

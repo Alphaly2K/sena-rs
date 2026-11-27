@@ -97,6 +97,7 @@ pub struct SceneTexture {
     pub format: SceneTextureFormat,
     // Share ownership of the decoder allocation without copying its pixels.
     pub pixels: Arc<Vec<u8>>,
+    pub(crate) dense_text: Option<Arc<Vec<u8>>>,
 }
 
 impl SceneTexture {
@@ -114,6 +115,7 @@ impl SceneTexture {
             height,
             format: SceneTextureFormat::Rgba8,
             pixels: Arc::new(pixels),
+            dense_text: None,
         }
     }
 
@@ -283,19 +285,28 @@ impl RectF {
 }
 
 pub fn rasterize_scene_rgba(scene: &FrameScene) -> Vec<u8> {
-    rasterize_scene_rgba_inner(scene, false)
+    rasterize_scene_rgba_inner(scene, false, 1)
 }
 
 /// PAL temporary render targets retain their alpha; presentation stays opaque.
 pub fn rasterize_target_rgba(scene: &FrameScene) -> Vec<u8> {
-    rasterize_scene_rgba_inner(scene, true)
+    rasterize_scene_rgba_inner(scene, true, 1)
 }
 
-fn rasterize_scene_rgba_inner(scene: &FrameScene, preserve_alpha: bool) -> Vec<u8> {
+/// Rasterize a presentation frame at twice its logical pixel extent.
+pub fn rasterize_scene_rgba_2x(scene: &FrameScene) -> Vec<u8> {
+    rasterize_scene_rgba_inner(scene, false, 2)
+}
+
+fn rasterize_scene_rgba_inner(scene: &FrameScene, preserve_alpha: bool, scale: u32) -> Vec<u8> {
     let resolved = resolve_raster_stage(scene);
     let scene = resolved.as_ref();
-    let width = scene.logical_width.max(1);
-    let height = scene.logical_height.max(1);
+    let width = scene.logical_width.max(1) * scale;
+    let height = scene.logical_height.max(1) * scale;
+    let scale_rect = |r: RectF| {
+        let scale = scale as f32;
+        RectF::new(r.x * scale, r.y * scale, r.w * scale, r.h * scale)
+    };
     let mut pixels = vec![0u8; width as usize * height as usize * 4];
     let bg = [
         (scene.clear_color[0].clamp(0.0, 1.0) * 255.0) as u8,
@@ -318,6 +329,18 @@ fn rasterize_scene_rgba_inner(scene: &FrameScene, preserve_alpha: bool) -> Vec<u
                     .iter()
                     .find(|texture| texture.id == sprite.texture_id)
                 {
+                    let physical_texture;
+                    let (texture, source_rect) = if let (2, Some(dense)) = (scale, &texture.dense_text) {
+                        physical_texture = SceneTexture {
+                            width: texture.width * 2,
+                            height: texture.height * 2,
+                            pixels: dense.clone(),
+                            ..texture.clone()
+                        };
+                        (&physical_texture, sprite.source_rect.map(|edge| edge.saturating_mul(2)))
+                    } else {
+                        (texture, sprite.source_rect)
+                    };
                     if sprite.raster_fx.is_some() || sprite.rotation[2].rem_euclid(512.0) != 0.0 {
                         blit_transformed_sprite(
                             &mut pixels,
@@ -325,6 +348,7 @@ fn rasterize_scene_rgba_inner(scene: &FrameScene, preserve_alpha: bool) -> Vec<u
                             height,
                             texture,
                             sprite,
+                            scale as f32,
                             preserve_alpha,
                         );
                         continue;
@@ -334,8 +358,8 @@ fn rasterize_scene_rgba_inner(scene: &FrameScene, preserve_alpha: bool) -> Vec<u
                         width,
                         height,
                         texture,
-                        sprite.dst,
-                        sprite.source_rect,
+                        scale_rect(sprite.dst),
+                        source_rect,
                         sprite.color,
                         sprite.render_mode,
                         sprite.effective_blend_state(),
@@ -348,7 +372,7 @@ fn rasterize_scene_rgba_inner(scene: &FrameScene, preserve_alpha: bool) -> Vec<u
                     &mut pixels,
                     width,
                     height,
-                    quad.dst,
+                    scale_rect(quad.dst),
                     quad.color,
                     preserve_alpha,
                 );
@@ -366,9 +390,10 @@ fn blit_transformed_sprite(
     height: u32,
     texture: &SceneTexture,
     sprite: &SpriteDraw,
+    scale: f32,
     preserve_alpha: bool,
 ) {
-    let corners = sprite.quad(true);
+    let corners = sprite.quad(true).map(|[x, y]| [x * scale, y * scale]);
     let min_x = corners
         .iter()
         .map(|p| p[0])
