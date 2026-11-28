@@ -4,6 +4,7 @@
 //! It owns the window/event loop boundary, the wgpu renderer, and the VM runtime.
 
 pub mod abi;
+pub mod achievements;
 pub mod animation;
 #[cfg(feature = "desktop")]
 pub mod app;
